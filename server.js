@@ -123,11 +123,29 @@ const ALLOWED_VIDEO_EXTENSIONS = new Set([
   '.mpg',
 ]);
 
+const ALLOWED_IMAGE_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+]);
+
+function isImageFile(file) {
+  const isImageMime = typeof file.mimetype === 'string' && file.mimetype.startsWith('image/');
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  return isImageMime || ALLOWED_IMAGE_EXTENSIONS.has(ext);
+}
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
-    const safeExt = ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : '.mp4';
+    let safeExt = '.mp4';
+    if (ALLOWED_VIDEO_EXTENSIONS.has(ext) || ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
+      safeExt = ext;
+    } else if (isImageFile(file)) {
+      safeExt = '.jpg';
+    }
     const uniqueName = `raw-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${safeExt}`;
     cb(null, uniqueName);
   },
@@ -144,11 +162,11 @@ const upload = multer({
     const ext = path.extname(file.originalname || '').toLowerCase();
     const isVideoExt = ALLOWED_VIDEO_EXTENSIONS.has(ext);
 
-    if (isVideoMime || isVideoExt) {
+    if (isVideoMime || isVideoExt || isImageFile(file)) {
       return cb(null, true);
     }
 
-    const err = new Error('Invalid file type. Please upload a valid video file.');
+    const err = new Error('Invalid file type. Please upload a valid video or photo file.');
     err.statusCode = 400;
     return cb(err);
   },
@@ -201,6 +219,25 @@ function processVideoTo1080p(inputPath, outputPath) {
   });
 }
 
+function processImageToHD(inputPath, outputPath) {
+  return new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .outputOptions([
+        '-vf', "scale='min(1920,iw)':-2",
+        '-q:v', '2',
+        '-frames:v', '1',
+      ])
+      .on('end', () => resolve(outputPath))
+      .on('error', (err, _stdout, stderr) => {
+        const detail = stderr ? stderr.trim().split('\n').slice(-3).join(' | ') : err.message;
+        const wrapped = new Error(`Photo optimization failed: ${detail || err.message}`);
+        wrapped.statusCode = 500;
+        reject(wrapped);
+      })
+      .save(outputPath);
+  });
+}
+
 async function sendWhatsAppText(toPhoneDigits, bodyText) {
   const token = process.env.WHATSAPP_TOKEN;
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
@@ -233,18 +270,18 @@ async function sendWhatsAppText(toPhoneDigits, bodyText) {
   return data;
 }
 
-async function uploadMediaToWhatsApp(filePath) {
+async function uploadMediaToWhatsApp(filePath, mimeType, fileName) {
   const token = process.env.WHATSAPP_TOKEN;
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
 
   const fileBuffer = await fs.promises.readFile(filePath);
   const formData = new FormData();
   formData.append('messaging_product', 'whatsapp');
-  formData.append('type', 'video/mp4');
+  formData.append('type', mimeType);
   formData.append(
     'file',
-    new Blob([fileBuffer], { type: 'video/mp4' }),
-    'WhatsappHD_1080p.mp4'
+    new Blob([fileBuffer], { type: mimeType }),
+    fileName
   );
 
   const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/media`;
@@ -267,37 +304,35 @@ async function uploadMediaToWhatsApp(filePath) {
   return data.id;
 }
 
-const MAX_WHATSAPP_VIDEO_BYTES = 16 * 1024 * 1024; // WhatsApp Cloud API 16 MB limit for type:"video"
-
-async function sendWhatsAppVideo(toPhoneDigits, mediaId, fileSizeBytes) {
+async function sendWhatsAppMedia(toPhoneDigits, mediaId, mediaType) {
   const token = process.env.WHATSAPP_TOKEN;
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
 
   const caption =
-    '✨ Optimized in 1080p by WhatsappHD by Nethuna!\n\n' +
-    'Save this video to your gallery, select it in WhatsApp Status, and tap the HD icon at the top before posting.';
+    mediaType === 'image'
+      ? '✨ Optimized in HD by WhatsappHD by Nethuna!\n\nSave this photo to your gallery, select it in WhatsApp Status, and tap the HD icon at the top before posting.'
+      : '✨ Optimized in 1080p by WhatsappHD by Nethuna!\n\nSave this video to your gallery, select it in WhatsApp Status, and tap the HD icon at the top before posting.';
 
-  const sendAsVideo = fileSizeBytes <= MAX_WHATSAPP_VIDEO_BYTES;
-  const payload = sendAsVideo
-    ? {
-        messaging_product: 'whatsapp',
-        to: toPhoneDigits,
-        type: 'video',
-        video: {
-          id: mediaId,
-          caption,
-        },
-      }
-    : {
-        messaging_product: 'whatsapp',
-        to: toPhoneDigits,
-        type: 'document',
-        document: {
-          id: mediaId,
-          filename: 'WhatsappHD_1080p.mp4',
-          caption,
-        },
-      };
+  const payload =
+    mediaType === 'image'
+      ? {
+          messaging_product: 'whatsapp',
+          to: toPhoneDigits,
+          type: 'image',
+          image: {
+            id: mediaId,
+            caption,
+          },
+        }
+      : {
+          messaging_product: 'whatsapp',
+          to: toPhoneDigits,
+          type: 'video',
+          video: {
+            id: mediaId,
+            caption,
+          },
+        };
 
   const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`;
   const response = await fetch(url, {
@@ -474,22 +509,48 @@ app.post('/api/upload', upload.single('video'), async (req, res, next) => {
       throw err;
     }
 
+    const isImage = isImageFile(req.file);
+
+    if (isImage) {
+      const outputFileName = `hd-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.jpg`;
+      processedFilePath = path.join(PROCESSED_DIR, outputFileName);
+
+      // 1. Optimize photo to crisp HD JPEG
+      await processImageToHD(rawFilePath, processedFilePath);
+
+      // 2. Upload processed image to Meta WhatsApp Cloud API
+      const mediaId = await uploadMediaToWhatsApp(
+        processedFilePath,
+        'image/jpeg',
+        'WhatsappHD_Photo.jpg'
+      );
+
+      // 3. Deliver as normal WhatsApp photo (type: "image")
+      const deliveryResult = await sendWhatsAppMedia(session.phoneNumber, mediaId, 'image');
+
+      return res.json({
+        success: true,
+        message: 'Your HD photo has been delivered to your WhatsApp inbox!',
+        mediaId,
+        messageId: deliveryResult?.messages?.[0]?.id || null,
+      });
+    }
+
     const outputFileName = `hd-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.mp4`;
     processedFilePath = path.join(PROCESSED_DIR, outputFileName);
 
     // 1. Optimize video to 1080p using low-RAM-safe FFmpeg settings
     await processVideoTo1080p(rawFilePath, processedFilePath);
-    const processedStat = await fs.promises.stat(processedFilePath);
 
     // 2. Upload processed MP4 to Meta WhatsApp Cloud API
-    const mediaId = await uploadMediaToWhatsApp(processedFilePath);
-
-    // 3. Deliver as playable video (<=16MB) or document (>16MB) to user's WhatsApp inbox
-    const deliveryResult = await sendWhatsAppVideo(
-      session.phoneNumber,
-      mediaId,
-      processedStat.size
+    const mediaId = await uploadMediaToWhatsApp(
+      processedFilePath,
+      'video/mp4',
+      'WhatsappHD_1080p.mp4'
     );
+
+    // 3. Always deliver as normal playable WhatsApp video (type: "video")
+    const deliveryResult = await sendWhatsAppMedia(session.phoneNumber, mediaId, 'video');
 
     return res.json({
       success: true,
