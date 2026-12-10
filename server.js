@@ -267,13 +267,37 @@ async function uploadMediaToWhatsApp(filePath) {
   return data.id;
 }
 
-async function sendWhatsAppDocument(toPhoneDigits, mediaId) {
+const MAX_WHATSAPP_VIDEO_BYTES = 16 * 1024 * 1024; // WhatsApp Cloud API 16 MB limit for type:"video"
+
+async function sendWhatsAppVideo(toPhoneDigits, mediaId, fileSizeBytes) {
   const token = process.env.WHATSAPP_TOKEN;
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
 
   const caption =
     '✨ Optimized in 1080p by WhatsappHD by Nethuna!\n\n' +
-    'Save this file to your gallery, select it in WhatsApp Status, and tap the HD icon at the top before posting.';
+    'Save this video to your gallery, select it in WhatsApp Status, and tap the HD icon at the top before posting.';
+
+  const sendAsVideo = fileSizeBytes <= MAX_WHATSAPP_VIDEO_BYTES;
+  const payload = sendAsVideo
+    ? {
+        messaging_product: 'whatsapp',
+        to: toPhoneDigits,
+        type: 'video',
+        video: {
+          id: mediaId,
+          caption,
+        },
+      }
+    : {
+        messaging_product: 'whatsapp',
+        to: toPhoneDigits,
+        type: 'document',
+        document: {
+          id: mediaId,
+          filename: 'WhatsappHD_1080p.mp4',
+          caption,
+        },
+      };
 
   const url = `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`;
   const response = await fetch(url, {
@@ -282,16 +306,7 @@ async function sendWhatsAppDocument(toPhoneDigits, mediaId) {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to: toPhoneDigits,
-      type: 'document',
-      document: {
-        id: mediaId,
-        filename: 'WhatsappHD_1080p.mp4',
-        caption,
-      },
-    }),
+    body: JSON.stringify(payload),
   });
 
   const data = await response.json().catch(() => ({}));
@@ -464,12 +479,17 @@ app.post('/api/upload', upload.single('video'), async (req, res, next) => {
 
     // 1. Optimize video to 1080p using low-RAM-safe FFmpeg settings
     await processVideoTo1080p(rawFilePath, processedFilePath);
+    const processedStat = await fs.promises.stat(processedFilePath);
 
     // 2. Upload processed MP4 to Meta WhatsApp Cloud API
     const mediaId = await uploadMediaToWhatsApp(processedFilePath);
 
-    // 3. Deliver as lossless document to user's WhatsApp inbox
-    const deliveryResult = await sendWhatsAppDocument(session.phoneNumber, mediaId);
+    // 3. Deliver as playable video (<=16MB) or document (>16MB) to user's WhatsApp inbox
+    const deliveryResult = await sendWhatsAppVideo(
+      session.phoneNumber,
+      mediaId,
+      processedStat.size
+    );
 
     return res.json({
       success: true,
