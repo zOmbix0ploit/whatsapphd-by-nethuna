@@ -20,16 +20,36 @@ const GRAPH_API_VERSION = 'v21.0';
 const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_UPLOAD_BYTES = 60 * 1024 * 1024; // 60 MB
 
-// Runtime WhatsApp token (can be updated live via Admin panel without redeploying)
-let runtimeWhatsAppToken = (process.env.WHATSAPP_TOKEN || '').trim();
-let tokenUpdatedAt = runtimeWhatsAppToken ? new Date().toISOString() : null;
+// Runtime WhatsApp configuration (can be updated live via Admin panel without redeploying)
+const runtimeConfig = {
+  whatsappToken: (process.env.WHATSAPP_TOKEN || '').trim(),
+  phoneNumberId: (process.env.PHONE_NUMBER_ID || '').trim(),
+  botPhoneNumber: (process.env.BOT_PHONE_NUMBER || '').replace(/\D/g, ''),
+  webhookVerifyToken: (process.env.WEBHOOK_VERIFY_TOKEN || 'nethuna_verify_2026').trim(),
+  updatedAt: process.env.WHATSAPP_TOKEN ? new Date().toISOString() : null,
+};
 
 function getWhatsAppToken() {
-  return runtimeWhatsAppToken;
+  return runtimeConfig.whatsappToken;
 }
 
-function getAdminPin() {
-  return (process.env.ADMIN_PIN || process.env.WEBHOOK_VERIFY_TOKEN || 'nethuna_verify_2026').trim();
+function getPhoneNumberId() {
+  return runtimeConfig.phoneNumberId;
+}
+
+function getBotPhoneNumber() {
+  return runtimeConfig.botPhoneNumber;
+}
+
+function getWebhookVerifyToken() {
+  return runtimeConfig.webhookVerifyToken;
+}
+
+function isValidAdminPin(pin) {
+  const input = String(pin || '').trim();
+  if (!input) return false;
+  const envPin = (process.env.ADMIN_PIN || process.env.WEBHOOK_VERIFY_TOKEN || 'nethuna_verify_2026').trim();
+  return input === envPin || input === runtimeConfig.webhookVerifyToken;
 }
 
 // Ensure required directories exist on startup
@@ -252,7 +272,7 @@ function processImageToHD(inputPath, outputPath) {
 
 async function sendWhatsAppText(toPhoneDigits, bodyText) {
   const token = getWhatsAppToken();
-  const phoneNumberId = process.env.PHONE_NUMBER_ID;
+  const phoneNumberId = getPhoneNumberId();
 
   if (!token || !phoneNumberId) {
     console.warn('[WhatsApp] Missing WHATSAPP_TOKEN or PHONE_NUMBER_ID; skipping text reply.');
@@ -284,7 +304,7 @@ async function sendWhatsAppText(toPhoneDigits, bodyText) {
 
 async function uploadMediaToWhatsApp(filePath, mimeType, fileName) {
   const token = getWhatsAppToken();
-  const phoneNumberId = process.env.PHONE_NUMBER_ID;
+  const phoneNumberId = getPhoneNumberId();
 
   const fileBuffer = await fs.promises.readFile(filePath);
   const formData = new FormData();
@@ -318,7 +338,7 @@ async function uploadMediaToWhatsApp(filePath, mimeType, fileName) {
 
 async function sendWhatsAppMedia(toPhoneDigits, mediaId, mediaType) {
   const token = getWhatsAppToken();
-  const phoneNumberId = process.env.PHONE_NUMBER_ID;
+  const phoneNumberId = getPhoneNumberId();
 
   const caption =
     mediaType === 'image'
@@ -374,8 +394,8 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'WhatsappHD by Nethuna' });
 });
 
-// Admin: Check current token status (masked)
-app.get('/api/admin/token-status', (_req, res) => {
+// Admin: Check current runtime config status (token masked)
+function handleGetAdminConfig(_req, res) {
   const token = getWhatsAppToken();
   const preview =
     token && token.length > 16
@@ -384,56 +404,101 @@ app.get('/api/admin/token-status', (_req, res) => {
         ? 'Configured'
         : null;
   res.json({
-    configured: Boolean(token),
+    configured: Boolean(token && getPhoneNumberId()),
     preview,
-    updatedAt: tokenUpdatedAt,
+    phoneNumberId: getPhoneNumberId(),
+    botPhoneNumber: getBotPhoneNumber(),
+    updatedAt: runtimeConfig.updatedAt,
   });
-});
+}
 
-// Admin: Live-update WhatsApp token without redeploying
-app.post('/api/admin/token', async (req, res) => {
+app.get('/api/admin/token-status', handleGetAdminConfig);
+app.get('/api/admin/config', handleGetAdminConfig);
+
+// Admin: Live-update WhatsApp token, phoneNumberId, botPhoneNumber, webhookVerifyToken (+ optional WABA subscribe)
+async function handleUpdateAdminConfig(req, res) {
   const pin = String(req.body?.pin || '').trim();
-  const newToken = String(req.body?.token || '').trim();
+  const incomingToken = String(req.body?.token || '').trim();
+  const incomingPhoneNumberId = String(req.body?.phoneNumberId || '').trim();
+  const incomingBotNumber = String(req.body?.botPhoneNumber || '').replace(/\D/g, '');
+  const incomingVerifyToken = String(req.body?.webhookVerifyToken || '').trim();
+  const incomingWabaId = String(req.body?.wabaId || '').replace(/\D/g, '');
 
-  if (!pin || pin !== getAdminPin()) {
+  if (!isValidAdminPin(pin)) {
     return res.status(403).json({ error: 'Invalid Admin PIN / Verify Token.' });
   }
 
-  if (!newToken || newToken.length < 20) {
+  const nextToken = incomingToken || runtimeConfig.whatsappToken;
+  const nextPhoneNumberId = incomingPhoneNumberId || runtimeConfig.phoneNumberId;
+  const nextBotNumber = incomingBotNumber || runtimeConfig.botPhoneNumber;
+  const nextVerifyToken = incomingVerifyToken || runtimeConfig.webhookVerifyToken;
+
+  if (!nextToken || nextToken.length < 20) {
     return res.status(400).json({ error: 'Please paste a valid Meta WhatsApp Access Token.' });
   }
 
-  // Validate token live against Meta Graph API if PHONE_NUMBER_ID is configured
-  const phoneNumberId = process.env.PHONE_NUMBER_ID;
-  if (phoneNumberId) {
+  if (!nextPhoneNumberId) {
+    return res.status(400).json({ error: 'Please provide a valid Phone Number ID.' });
+  }
+
+  // Validate token + phoneNumberId live against Meta Graph API
+  try {
+    const checkRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_API_VERSION}/${nextPhoneNumberId}?fields=id,display_phone_number`,
+      {
+        headers: { Authorization: `Bearer ${nextToken}` },
+      }
+    );
+    const checkData = await checkRes.json().catch(() => ({}));
+    if (!checkRes.ok) {
+      const msg = checkData?.error?.message || `HTTP ${checkRes.status}`;
+      return res.status(400).json({ error: `Meta rejected Token / Phone Number ID: ${msg}` });
+    }
+  } catch (err) {
+    return res.status(502).json({ error: `Could not verify with Meta: ${err.message}` });
+  }
+
+  // Optionally auto-subscribe WABA to this app's webhooks
+  let wabaSubscribed = false;
+  if (incomingWabaId) {
     try {
-      const checkRes = await fetch(
-        `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}?fields=id,display_phone_number`,
+      const subRes = await fetch(
+        `https://graph.facebook.com/${GRAPH_API_VERSION}/${incomingWabaId}/subscribed_apps`,
         {
-          headers: { Authorization: `Bearer ${newToken}` },
+          method: 'POST',
+          headers: { Authorization: `Bearer ${nextToken}` },
         }
       );
-      const checkData = await checkRes.json().catch(() => ({}));
-      if (!checkRes.ok) {
-        const msg = checkData?.error?.message || `HTTP ${checkRes.status}`;
-        return res.status(400).json({ error: `Meta rejected this token: ${msg}` });
+      if (subRes.ok) {
+        wabaSubscribed = true;
       }
-    } catch (err) {
-      return res.status(502).json({ error: `Could not verify token with Meta: ${err.message}` });
+    } catch (_e) {
+      // Non-fatal
     }
   }
 
-  runtimeWhatsAppToken = newToken;
-  tokenUpdatedAt = new Date().toISOString();
-  console.log('[Admin] WhatsApp token updated live at', tokenUpdatedAt);
+  runtimeConfig.whatsappToken = nextToken;
+  runtimeConfig.phoneNumberId = nextPhoneNumberId;
+  runtimeConfig.botPhoneNumber = nextBotNumber;
+  runtimeConfig.webhookVerifyToken = nextVerifyToken;
+  runtimeConfig.updatedAt = new Date().toISOString();
+
+  console.log('[Admin] WhatsApp config updated live at', runtimeConfig.updatedAt);
 
   return res.json({
     success: true,
-    message: 'WhatsApp token verified and updated live!',
-    preview: `${newToken.slice(0, 10)}...${newToken.slice(-6)}`,
-    updatedAt: tokenUpdatedAt,
+    message: wabaSubscribed
+      ? 'Settings verified, saved live, and WABA webhook subscribed!'
+      : 'Settings verified and updated live!',
+    preview: `${nextToken.slice(0, 10)}...${nextToken.slice(-6)}`,
+    phoneNumberId: runtimeConfig.phoneNumberId,
+    botPhoneNumber: runtimeConfig.botPhoneNumber,
+    updatedAt: runtimeConfig.updatedAt,
   });
-});
+}
+
+app.post('/api/admin/token', handleUpdateAdminConfig);
+app.post('/api/admin/config', handleUpdateAdminConfig);
 
 app.get('/', (_req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
@@ -454,7 +519,7 @@ app.post('/api/session', (_req, res) => {
   sessionsById.set(sessionId, session);
   sessionsByCode.set(code, session);
 
-  const botNumber = (process.env.BOT_PHONE_NUMBER || '').replace(/\D/g, '');
+  const botNumber = getBotPhoneNumber();
 
   res.status(201).json({
     sessionId,
@@ -495,8 +560,8 @@ app.get('/webhook', (req, res) => {
 
   if (
     mode === 'subscribe' &&
-    process.env.WEBHOOK_VERIFY_TOKEN &&
-    token === process.env.WEBHOOK_VERIFY_TOKEN
+    getWebhookVerifyToken() &&
+    token === getWebhookVerifyToken()
   ) {
     console.log('[Webhook] Verification succeeded.');
     return res.status(200).send(challenge);
@@ -589,7 +654,7 @@ app.post('/api/upload', upload.single('video'), async (req, res, next) => {
       throw err;
     }
 
-    if (!getWhatsAppToken() || !process.env.PHONE_NUMBER_ID) {
+    if (!getWhatsAppToken() || !getPhoneNumberId()) {
       const err = new Error(
         'Server WhatsApp API credentials (WHATSAPP_TOKEN / PHONE_NUMBER_ID) are not configured.'
       );
