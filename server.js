@@ -20,6 +20,18 @@ const GRAPH_API_VERSION = 'v21.0';
 const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_UPLOAD_BYTES = 60 * 1024 * 1024; // 60 MB
 
+// Runtime WhatsApp token (can be updated live via Admin panel without redeploying)
+let runtimeWhatsAppToken = (process.env.WHATSAPP_TOKEN || '').trim();
+let tokenUpdatedAt = runtimeWhatsAppToken ? new Date().toISOString() : null;
+
+function getWhatsAppToken() {
+  return runtimeWhatsAppToken;
+}
+
+function getAdminPin() {
+  return (process.env.ADMIN_PIN || process.env.WEBHOOK_VERIFY_TOKEN || 'nethuna_verify_2026').trim();
+}
+
 // Ensure required directories exist on startup
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
 const PROCESSED_DIR = path.join(__dirname, 'processed');
@@ -239,7 +251,7 @@ function processImageToHD(inputPath, outputPath) {
 }
 
 async function sendWhatsAppText(toPhoneDigits, bodyText) {
-  const token = process.env.WHATSAPP_TOKEN;
+  const token = getWhatsAppToken();
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
 
   if (!token || !phoneNumberId) {
@@ -271,7 +283,7 @@ async function sendWhatsAppText(toPhoneDigits, bodyText) {
 }
 
 async function uploadMediaToWhatsApp(filePath, mimeType, fileName) {
-  const token = process.env.WHATSAPP_TOKEN;
+  const token = getWhatsAppToken();
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
 
   const fileBuffer = await fs.promises.readFile(filePath);
@@ -305,7 +317,7 @@ async function uploadMediaToWhatsApp(filePath, mimeType, fileName) {
 }
 
 async function sendWhatsAppMedia(toPhoneDigits, mediaId, mediaType) {
-  const token = process.env.WHATSAPP_TOKEN;
+  const token = getWhatsAppToken();
   const phoneNumberId = process.env.PHONE_NUMBER_ID;
 
   const caption =
@@ -360,6 +372,67 @@ async function sendWhatsAppMedia(toPhoneDigits, mediaId, mediaType) {
 // ---------------------------------------------------------------------------
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'WhatsappHD by Nethuna' });
+});
+
+// Admin: Check current token status (masked)
+app.get('/api/admin/token-status', (_req, res) => {
+  const token = getWhatsAppToken();
+  const preview =
+    token && token.length > 16
+      ? `${token.slice(0, 10)}...${token.slice(-6)}`
+      : token
+        ? 'Configured'
+        : null;
+  res.json({
+    configured: Boolean(token),
+    preview,
+    updatedAt: tokenUpdatedAt,
+  });
+});
+
+// Admin: Live-update WhatsApp token without redeploying
+app.post('/api/admin/token', async (req, res) => {
+  const pin = String(req.body?.pin || '').trim();
+  const newToken = String(req.body?.token || '').trim();
+
+  if (!pin || pin !== getAdminPin()) {
+    return res.status(403).json({ error: 'Invalid Admin PIN / Verify Token.' });
+  }
+
+  if (!newToken || newToken.length < 20) {
+    return res.status(400).json({ error: 'Please paste a valid Meta WhatsApp Access Token.' });
+  }
+
+  // Validate token live against Meta Graph API if PHONE_NUMBER_ID is configured
+  const phoneNumberId = process.env.PHONE_NUMBER_ID;
+  if (phoneNumberId) {
+    try {
+      const checkRes = await fetch(
+        `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}?fields=id,display_phone_number`,
+        {
+          headers: { Authorization: `Bearer ${newToken}` },
+        }
+      );
+      const checkData = await checkRes.json().catch(() => ({}));
+      if (!checkRes.ok) {
+        const msg = checkData?.error?.message || `HTTP ${checkRes.status}`;
+        return res.status(400).json({ error: `Meta rejected this token: ${msg}` });
+      }
+    } catch (err) {
+      return res.status(502).json({ error: `Could not verify token with Meta: ${err.message}` });
+    }
+  }
+
+  runtimeWhatsAppToken = newToken;
+  tokenUpdatedAt = new Date().toISOString();
+  console.log('[Admin] WhatsApp token updated live at', tokenUpdatedAt);
+
+  return res.json({
+    success: true,
+    message: 'WhatsApp token verified and updated live!',
+    preview: `${newToken.slice(0, 10)}...${newToken.slice(-6)}`,
+    updatedAt: tokenUpdatedAt,
+  });
 });
 
 app.get('/', (_req, res) => {
@@ -501,9 +574,9 @@ app.post('/api/upload', upload.single('video'), async (req, res, next) => {
       throw err;
     }
 
-    if (!process.env.WHATSAPP_TOKEN || !process.env.PHONE_NUMBER_ID) {
+    if (!getWhatsAppToken() || !process.env.PHONE_NUMBER_ID) {
       const err = new Error(
-        'Server WhatsApp API credentials (WHATSAPP_TOKEN / PHONE_NUMBER_ID) are not configured in .env.'
+        'Server WhatsApp API credentials (WHATSAPP_TOKEN / PHONE_NUMBER_ID) are not configured.'
       );
       err.statusCode = 500;
       throw err;
