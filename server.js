@@ -513,7 +513,22 @@ app.post('/webhook', (req, res) => {
 
   setImmediate(async () => {
     try {
-      const message = req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+      const value = req.body?.entry?.[0]?.changes?.[0]?.value;
+      const statusUpdate = value?.statuses?.[0];
+      if (statusUpdate) {
+        if (statusUpdate.status === 'failed') {
+          console.error(
+            '[Webhook] Meta async delivery FAILED:',
+            JSON.stringify(statusUpdate.errors || statusUpdate)
+          );
+        } else {
+          console.log(
+            `[Webhook] Status update: ${statusUpdate.status} (to ${formatMaskedPhone(statusUpdate.recipient_id)})`
+          );
+        }
+      }
+
+      const message = value?.messages?.[0];
       if (!message) {
         return; // Status update, read receipt, or non-message event
       }
@@ -624,6 +639,9 @@ app.post('/api/upload', upload.single('video'), async (req, res, next) => {
 
     // 3. Always deliver as normal playable WhatsApp video (type: "video")
     const deliveryResult = await sendWhatsAppMedia(session.phoneNumber, mediaId, 'video');
+    console.log(
+      `[Upload] Sent video to ${formatMaskedPhone(session.phoneNumber)} (mediaId=${mediaId}, msgId=${deliveryResult?.messages?.[0]?.id || 'n/a'})`
+    );
 
     return res.json({
       success: true,
