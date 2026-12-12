@@ -341,24 +341,36 @@
       <div class="mb-4 flex items-center justify-between">
         <div>
           <h3 class="text-base font-bold text-white">WhatsApp Bot Settings</h3>
-          <p id="admin-token-current" class="mt-0.5 font-mono text-[11px] text-zinc-400">Checking current config...</p>
+          <p id="admin-token-current" class="mt-0.5 font-mono text-[11px] text-zinc-400">Locked — enter admin password</p>
         </div>
         <button id="close-admin-modal-btn" type="button" class="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-white" aria-label="Close">✕</button>
       </div>
 
       <div id="admin-feedback" class="mb-3 hidden rounded-xl px-3.5 py-2.5 text-xs"></div>
 
-      <form id="admin-token-form" class="space-y-3">
+      <!-- Step A: Password Lock Screen -->
+      <form id="admin-unlock-form" class="space-y-3">
         <div>
-          <label for="admin-pin-input" class="mb-1 block text-xs font-medium text-zinc-400">Admin PIN / Current Verify Token *</label>
+          <label for="admin-pin-input" class="mb-1 block text-xs font-medium text-zinc-400">Admin Password</label>
           <input
             id="admin-pin-input"
             type="password"
             required
-            placeholder="e.g. nethuna_verify_2026"
-            class="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-sm text-white placeholder-zinc-600 focus:border-emerald-500 focus:outline-none"
+            placeholder="Enter admin password"
+            class="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-white placeholder-zinc-600 focus:border-emerald-500 focus:outline-none"
           />
         </div>
+        <button
+          id="admin-unlock-btn"
+          type="submit"
+          class="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          <span>Unlock Admin Settings</span>
+        </button>
+      </form>
+
+      <!-- Step B: Unlocked Settings Form -->
+      <form id="admin-token-form" class="hidden space-y-3">
         <div>
           <label for="admin-token-input" class="mb-1 block text-xs font-medium text-zinc-400">WHATSAPP_TOKEN <span class="text-zinc-500">(blank = keep current)</span></label>
           <textarea
@@ -374,7 +386,7 @@
             <input
               id="admin-phone-id-input"
               type="text"
-              placeholder="e.g. 1467398619792592"
+              placeholder="e.g. 1544720398717986"
               class="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -383,7 +395,7 @@
             <input
               id="admin-bot-number-input"
               type="text"
-              placeholder="e.g. 15556289025"
+              placeholder="e.g. 15556442086"
               class="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -846,13 +858,15 @@
       });
 
       // ---------------------------------------------------------------------
-      // Admin Config Update Modal
+      // Admin Config Update Modal (Password-Protected)
       // ---------------------------------------------------------------------
       const adminModal = document.getElementById('admin-modal');
       const openAdminBtn = document.getElementById('open-admin-modal-btn');
       const closeAdminBtn = document.getElementById('close-admin-modal-btn');
       const adminTokenCurrent = document.getElementById('admin-token-current');
       const adminFeedback = document.getElementById('admin-feedback');
+      const adminUnlockForm = document.getElementById('admin-unlock-form');
+      const adminUnlockBtn = document.getElementById('admin-unlock-btn');
       const adminForm = document.getElementById('admin-token-form');
       const adminPinInput = document.getElementById('admin-pin-input');
       const adminTokenInput = document.getElementById('admin-token-input');
@@ -861,6 +875,7 @@
       const adminWabaIdInput = document.getElementById('admin-waba-id-input');
       const adminVerifyTokenInput = document.getElementById('admin-verify-token-input');
       const adminSaveBtn = document.getElementById('admin-save-btn');
+      let unlockedAdminPassword = '';
 
       function showAdminFeedback(msg, isSuccess) {
         adminFeedback.textContent = msg;
@@ -869,38 +884,67 @@
           : 'mb-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300';
       }
 
-      async function loadTokenStatus() {
-        try {
-          const res = await fetch('/api/admin/config');
-          const data = await res.json();
-          adminTokenCurrent.textContent = data.configured
-            ? `Token: ${data.preview} • Bot: +${data.botPhoneNumber || 'unset'}`
-            : 'Not fully configured';
-          adminPhoneIdInput.value = data.phoneNumberId || '';
-          adminBotNumberInput.value = data.botPhoneNumber || '';
-        } catch (_e) {
-          adminTokenCurrent.textContent = 'Could not load current config';
-        }
-      }
-
-      openAdminBtn.addEventListener('click', function () {
-        adminFeedback.className = 'mb-3 hidden rounded-xl px-3.5 py-2.5 text-xs';
+      function resetAdminModalToLocked() {
+        unlockedAdminPassword = '';
+        adminPinInput.value = '';
         adminTokenInput.value = '';
         adminWabaIdInput.value = '';
         adminVerifyTokenInput.value = '';
+        adminFeedback.className = 'mb-3 hidden rounded-xl px-3.5 py-2.5 text-xs';
+        adminTokenCurrent.textContent = 'Locked — enter admin password';
+        adminUnlockForm.classList.remove('hidden');
+        adminForm.classList.add('hidden');
+      }
+
+      openAdminBtn.addEventListener('click', function () {
+        resetAdminModalToLocked();
         adminModal.classList.remove('hidden');
         adminModal.classList.add('flex');
-        loadTokenStatus();
+        setTimeout(() => adminPinInput.focus(), 50);
       });
 
       function closeAdminModal() {
         adminModal.classList.add('hidden');
         adminModal.classList.remove('flex');
+        resetAdminModalToLocked();
       }
 
       closeAdminBtn.addEventListener('click', closeAdminModal);
       adminModal.addEventListener('click', function (e) {
         if (e.target === adminModal) closeAdminModal();
+      });
+
+      adminUnlockForm.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        adminUnlockBtn.disabled = true;
+        adminUnlockBtn.textContent = 'Checking password...';
+        adminFeedback.className = 'mb-3 hidden rounded-xl px-3.5 py-2.5 text-xs';
+        try {
+          const password = adminPinInput.value;
+          const res = await fetch('/api/admin/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: password }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            showAdminFeedback(data.error || 'Incorrect admin password.', false);
+          } else {
+            unlockedAdminPassword = password;
+            adminTokenCurrent.textContent = data.configured
+              ? `Token: ${data.preview} • Bot: +${data.botPhoneNumber || 'unset'}`
+              : 'Not fully configured';
+            adminPhoneIdInput.value = data.phoneNumberId || '';
+            adminBotNumberInput.value = data.botPhoneNumber || '';
+            adminUnlockForm.classList.add('hidden');
+            adminForm.classList.remove('hidden');
+          }
+        } catch (_err) {
+          showAdminFeedback('Network error while checking password.', false);
+        } finally {
+          adminUnlockBtn.disabled = false;
+          adminUnlockBtn.textContent = 'Unlock Admin Settings';
+        }
       });
 
       adminForm.addEventListener('submit', async function (e) {
@@ -912,7 +956,7 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              pin: adminPinInput.value,
+              pin: unlockedAdminPassword,
               token: adminTokenInput.value,
               phoneNumberId: adminPhoneIdInput.value,
               botPhoneNumber: adminBotNumberInput.value,

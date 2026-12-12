@@ -45,11 +45,13 @@ function getWebhookVerifyToken() {
   return runtimeConfig.webhookVerifyToken;
 }
 
+function getAdminPassword() {
+  return (process.env.ADMIN_PASSWORD || 'Wansu@2007').trim();
+}
+
 function isValidAdminPin(pin) {
   const input = String(pin || '').trim();
-  if (!input) return false;
-  const envPin = (process.env.ADMIN_PIN || process.env.WEBHOOK_VERIFY_TOKEN || 'nethuna_verify_2026').trim();
-  return input === envPin || input === runtimeConfig.webhookVerifyToken;
+  return Boolean(input) && input === getAdminPassword();
 }
 
 // Ensure required directories exist on startup
@@ -394,8 +396,13 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'WhatsappHD by Nethuna' });
 });
 
-// Admin: Check current runtime config status (token masked)
-function handleGetAdminConfig(_req, res) {
+// Admin: Verify password and return current runtime config status (token masked)
+function handleGetAdminConfig(req, res) {
+  const pin = req.headers['x-admin-password'] || req.body?.pin || '';
+  if (!isValidAdminPin(pin)) {
+    return res.status(403).json({ error: 'Incorrect admin password.' });
+  }
+
   const token = getWhatsAppToken();
   const preview =
     token && token.length > 16
@@ -403,7 +410,7 @@ function handleGetAdminConfig(_req, res) {
       : token
         ? 'Configured'
         : null;
-  res.json({
+  return res.json({
     configured: Boolean(token && getPhoneNumberId()),
     preview,
     phoneNumberId: getPhoneNumberId(),
@@ -412,6 +419,7 @@ function handleGetAdminConfig(_req, res) {
   });
 }
 
+app.post('/api/admin/verify', handleGetAdminConfig);
 app.get('/api/admin/token-status', handleGetAdminConfig);
 app.get('/api/admin/config', handleGetAdminConfig);
 
